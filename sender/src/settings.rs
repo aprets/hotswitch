@@ -23,13 +23,9 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Mac => "Mac",
-            Mode::Windows => "Windows PC",
+            Mode::Windows => "PC",
             Mode::Ps5 => "PS5",
         }
-    }
-
-    pub fn index(self) -> usize {
-        self as usize
     }
 
     /// Name passed to the `on-mode-changed` hook.
@@ -192,21 +188,26 @@ const KEYS: &[(u16, &str, Code)] = &[
 pub struct Settings {
     /// Windows receiver, `IP:port`.
     pub receiver: Option<String>,
-    /// The PS5 monitor's serial. PS5 mode switches no monitor until one is saved.
+    /// The second screen's serial: the monitor the PC and the PS5 share. Nothing is switched
+    /// until one is saved.
     pub monitor: Option<String>,
+    /// The device the second screen belongs to, and the shortcut's target: Windows or Ps5.
+    pub second_screen: Mode,
+    /// VCP 0x60 value of the PC's input (0x10 is DisplayPort 2).
+    pub pc_input: u16,
     /// VCP 0x60 value of the PS5's input (0x11 is HDMI 1).
     pub ps5_input: u16,
-    /// VCP 0x60 value the monitor goes back to when PS5 mode ends (0x0F is DisplayPort 1).
+    /// VCP 0x60 value the monitor goes back to when the Mac gets it back (0x0F is DisplayPort 1).
     pub mac_input: u16,
-    /// In PS5 mode, also detach the monitor from macOS with BetterDisplay, as the receiver
-    /// hooks do for the PC, so windows don't land on a screen showing the PS5.
+    /// While the PC or the PS5 has the monitor, also detach it from macOS with BetterDisplay,
+    /// so windows don't land on a screen showing something else.
     pub detach_display: bool,
-    /// How PS5 mode puts the PS5 on the monitor.
+    /// How the monitor is handed to the PC or the PS5.
     pub monitor_control: MonitorControl,
     /// CoreAudio input that carries the PS5's sound. Empty: PS5 mode plays no audio.
     pub audio_input: String,
-    /// Shortcut per mode, indexed like `Mode::ALL`.
-    pub hotkeys: [Option<Hotkey>; 3],
+    /// The one shortcut: from the Mac to the second screen's device, and back.
+    pub hotkey: Option<Hotkey>,
     /// The modes this Mac offers. Mac is always there; a desk without a PC leaves Windows out.
     pub modes: Vec<Mode>,
     /// The HDMI switch that sends the PS5 to one desk at a time. None: no switch.
@@ -221,7 +222,8 @@ pub enum MonitorControl {
     #[default]
     Ddc,
     /// For a monitor without DDC/CI on input auto-select: sleep this Mac's display, so its
-    /// signal drops and the monitor finds the PS5 by itself. Leaving wakes it again.
+    /// signal drops and the monitor finds the PS5 by itself. Leaving wakes it again. It sleeps
+    /// every screen, so the monitor only ever follows the shortcut.
     DisplaySleep,
     /// Leave the monitor alone.
     None,
@@ -241,26 +243,23 @@ pub struct HdmiSwitch {
 
 impl Default for Settings {
     fn default() -> Self {
-        let ctrl = |key, option| Hotkey {
-            key,
-            ctrl: true,
-            option,
-            shift: false,
-            command: false,
-        };
         Self {
             receiver: None,
             monitor: None,
+            second_screen: Mode::Windows,
+            pc_input: 0x10,
             ps5_input: 0x11,
             mac_input: 0x0F,
             detach_display: true,
             monitor_control: MonitorControl::Ddc,
             audio_input: "Microphone In".into(),
-            hotkeys: [
-                None,
-                Some(ctrl(KEY_ESCAPE, false)),
-                Some(ctrl(KEY_ESCAPE, true)),
-            ],
+            hotkey: Some(Hotkey {
+                key: KEY_ESCAPE,
+                ctrl: true,
+                option: false,
+                shift: false,
+                command: false,
+            }),
             modes: Mode::ALL.to_vec(),
             hdmi_switch: None,
         }
@@ -268,6 +267,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The second screen's device, if this Mac offers it; otherwise the first device it does
+    /// offer. A desk without a PC gets the PS5 whatever the file says.
+    pub fn device(&self) -> Option<Mode> {
+        [self.second_screen, Mode::Windows, Mode::Ps5]
+            .into_iter()
+            .find(|&m| m != Mode::Mac && self.modes.contains(&m))
+    }
+
     pub fn audio_route(&self, mode: Mode) -> Option<AudioRoute> {
         match mode {
             Mode::Mac => None,
@@ -283,9 +290,13 @@ impl Settings {
         mode == Mode::Mac || self.modes.contains(&mode)
     }
 
-    /// The monitor input a mode needs. Windows switching stays in the receiver hooks for now.
-    pub fn monitor_input(&self, mode: Mode) -> Option<u16> {
-        (mode == Mode::Ps5).then_some(self.ps5_input)
+    /// The monitor input that shows a device.
+    pub fn monitor_input(&self, device: Mode) -> u16 {
+        match device {
+            Mode::Mac => self.mac_input,
+            Mode::Windows => self.pc_input,
+            Mode::Ps5 => self.ps5_input,
+        }
     }
 
     pub fn load(dir: &Path) -> Self {
@@ -378,11 +389,12 @@ mod tests {
     #[test]
     fn defaults_round_trip() {
         let s = Settings::default();
-        assert_eq!(s.hotkeys[Mode::Windows.index()].unwrap().label(), "⌃⎋");
-        assert_eq!(s.hotkeys[Mode::Ps5.index()].unwrap().label(), "⌃⌥⎋");
+        assert_eq!(s.hotkey.unwrap().label(), "⌃⎋");
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
         let partial: Settings = serde_json::from_str(r#"{"receiver":"10.0.0.209:24801"}"#).unwrap();
+        assert_eq!(partial.device(), Some(Mode::Windows));
+        assert_eq!(partial.monitor_input(Mode::Windows), 0x10);
         assert_eq!(partial.ps5_input, 0x11);
         assert_eq!(partial.mac_input, 0x0F);
         assert!(partial.detach_display);
@@ -433,6 +445,25 @@ mod tests {
         let old: Settings =
             serde_json::from_str(r#"{"receiver":"10.0.0.209:24801","restore_input":15}"#).unwrap();
         assert_eq!(old.receiver.as_deref(), Some("10.0.0.209:24801"));
+        // The per-mode shortcuts are dropped for the one ⌃⎋, whatever they were.
+        let per_mode: Settings = serde_json::from_str(
+            r#"{"hotkeys":[null,{"key":53,"ctrl":true,"option":true},{"key":53,"ctrl":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(per_mode.hotkey.unwrap().label(), "⌃⎋");
+    }
+
+    #[test]
+    fn the_second_screen_only_offers_this_macs_devices() {
+        let artur: Settings = serde_json::from_str(r#"{"second_screen":"ps5"}"#).unwrap();
+        assert_eq!(artur.device(), Some(Mode::Ps5));
+        // Shui's desk has no PC: the PS5 even if the file names the PC.
+        let shui: Settings =
+            serde_json::from_str(r#"{"modes":["mac","ps5"],"second_screen":"windows"}"#).unwrap();
+        assert_eq!(shui.device(), Some(Mode::Ps5));
+        assert!(!shui.has_mode(Mode::Windows));
+        let mac_only: Settings = serde_json::from_str(r#"{"modes":["mac"]}"#).unwrap();
+        assert_eq!(mac_only.device(), None);
     }
 
     #[test]

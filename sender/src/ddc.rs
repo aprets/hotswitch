@@ -107,6 +107,7 @@ pub struct Screen {
     serial: i64,
     x: f64,
     main: bool,
+    builtin: bool,
 }
 
 pub fn screens() -> Vec<Screen> {
@@ -121,18 +122,27 @@ pub fn screens() -> Vec<Screen> {
                 serial: d.serial_number() as i64,
                 x: d.bounds().origin.x,
                 main: d.is_main(),
+                builtin: d.is_builtin(),
             }
         })
         .collect()
 }
 
+fn is(id: &Identity, s: &Screen) -> bool {
+    s.vendor == id.vendor && s.product == id.product && s.serial == id.serial_number
+}
+
+/// True when `target` is this Mac's only external screen, so handing it to the PC or the PS5
+/// would leave the Mac with the built-in display or nothing. Counts whether or not `target`
+/// is attached right now, since a detached monitor drops out of the list.
+pub fn only_external(target: &Identity, screens: &[Screen]) -> bool {
+    !screens.iter().any(|s| !s.builtin && !is(target, s))
+}
+
 /// Where a monitor is, in words a person can match to the desk: "Left, menu bar", "Right",
 /// "Only screen" or "Not showing" (switched away or detached).
 pub fn placement(id: &Identity, screens: &[Screen]) -> String {
-    let Some(me) = screens
-        .iter()
-        .find(|s| s.vendor == id.vendor && s.product == id.product && s.serial == id.serial_number)
-    else {
+    let Some(me) = screens.iter().find(|s| is(id, s)) else {
         return "Not showing".into();
     };
     let left_of_me = screens.iter().filter(|s| s.x < me.x).count();
@@ -159,11 +169,11 @@ pub fn targetable(found: &[Identity]) -> Vec<Identity> {
         .collect()
 }
 
-/// The monitor saved for PS5 mode. Never picks one on its own: with no serial saved it
+/// The monitor saved as the second screen. Never picks one on its own: with no serial saved it
 /// refuses, since any monitor could be the wrong one.
 pub fn resolve(found: &[Identity], wanted: Option<&str>) -> Result<Identity, String> {
     let Some(serial) = wanted.filter(|s| !s.is_empty()) else {
-        return Err("Choose the PS5 monitor in Settings".into());
+        return Err("Choose the second screen in Settings".into());
     };
     let mut matches = found.iter().filter(|id| id.serial == serial);
     let id = matches
@@ -511,6 +521,7 @@ mod tests {
             serial,
             x,
             main,
+            builtin: false,
         };
         let (left, right) = (monitor("L", 111), monitor("R", 222));
         let both = [screen(222, 2560.0, false), screen(111, 0.0, true)];
@@ -528,14 +539,41 @@ mod tests {
         let found = [ps5.clone(), monitor("OTHERMON", 222)];
         assert_eq!(
             resolve(&found, None),
-            Err("Choose the PS5 monitor in Settings".into())
+            Err("Choose the second screen in Settings".into())
         );
         assert_eq!(
             resolve(&[ps5.clone()], None),
-            Err("Choose the PS5 monitor in Settings".into())
+            Err("Choose the second screen in Settings".into())
         );
         // The saved monitor is used whether or not it shows the menu bar: in Artur's setup the
         // PS5 monitor usually is the main display.
         assert_eq!(resolve(&found, Some("PS5MON")), Ok(ps5));
+    }
+
+    #[test]
+    fn one_screen_means_no_other_external_monitor() {
+        let screen = |serial, builtin| Screen {
+            vendor: 4242,
+            product: 1001,
+            serial,
+            x: 0.0,
+            main: false,
+            builtin,
+        };
+        let target = monitor("LEFT", 111);
+        // Artur's desk: two monitors. Detaching the target doesn't make it a one-screen desk.
+        assert!(!only_external(
+            &target,
+            &[screen(111, false), screen(222, false)]
+        ));
+        assert!(!only_external(&target, &[screen(222, false)]));
+        // Shui's desk, or a laptop with one monitor: the built-in screen doesn't count.
+        assert!(only_external(&target, &[screen(111, false)]));
+        assert!(only_external(
+            &target,
+            &[screen(111, false), screen(1, true)]
+        ));
+        assert!(only_external(&target, &[screen(1, true)]));
+        assert!(only_external(&target, &[]));
     }
 }

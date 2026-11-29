@@ -1,6 +1,6 @@
 //! The settings window: one small native AppKit form instead of chains of prompts.
 
-use crate::settings::{Mode, Settings};
+use crate::settings::Settings;
 use crate::{ddc, passthrough};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -18,10 +18,11 @@ use objc2_foundation::{
 pub enum Action {
     Receiver(String),
     Monitor(Option<String>),
+    PcInput(u16),
     Ps5Input(u16),
     MacInput(u16),
     AudioInput(String),
-    RecordHotkey(Mode),
+    RecordHotkey,
     StartOnLogin(bool),
     Closed,
 }
@@ -62,6 +63,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(pcInputChanged:))]
+        fn pc_input_changed(&self, sender: &NSPopUpButton) {
+            if let Some((value, _)) = ddc::INPUTS.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_action)(Action::PcInput(*value));
+            }
+        }
+
         #[unsafe(method(inputChanged:))]
         fn input_changed(&self, sender: &NSPopUpButton) {
             if let Some((value, _)) = ddc::INPUTS.get(sender.indexOfSelectedItem() as usize) {
@@ -85,10 +93,8 @@ define_class!(
         }
 
         #[unsafe(method(recordHotkey:))]
-        fn record_hotkey(&self, sender: &NSButton) {
-            if let Some(mode) = Mode::ALL.get(sender.tag() as usize) {
-                (self.ivars().on_action)(Action::RecordHotkey(*mode));
-            }
+        fn record_hotkey(&self, _sender: &NSButton) {
+            (self.ivars().on_action)(Action::RecordHotkey);
         }
 
         #[unsafe(method(loginToggled:))]
@@ -105,10 +111,11 @@ pub struct SettingsWindow {
     receiver: Retained<NSTextField>,
     receiver_note: Retained<NSTextField>,
     monitor: Retained<NSPopUpButton>,
+    pc_input: Retained<NSPopUpButton>,
     ps5_input: Retained<NSPopUpButton>,
     mac_input: Retained<NSPopUpButton>,
     audio_input: Retained<NSPopUpButton>,
-    hotkeys: Vec<Retained<NSButton>>,
+    hotkey: Retained<NSButton>,
     login: Retained<NSButton>,
 }
 
@@ -160,33 +167,28 @@ impl SettingsWindow {
         receiver_note.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let monitor = popup(sel!(monitorChanged:));
+        let pc_input = popup(sel!(pcInputChanged:));
         let ps5_input = popup(sel!(inputChanged:));
         let mac_input = popup(sel!(macInputChanged:));
         for (_, name) in ddc::INPUTS {
+            pc_input.addItemWithTitle(&ns(name));
             ps5_input.addItemWithTitle(&ns(name));
             mac_input.addItemWithTitle(&ns(name));
         }
         let audio_input = popup(sel!(audioChanged:));
 
-        let hotkeys: Vec<Retained<NSButton>> = Mode::ALL
-            .iter()
-            .map(|mode| {
-                let b = unsafe {
-                    NSButton::buttonWithTitle_target_action(
-                        &ns("Record Shortcut"),
-                        target,
-                        Some(sel!(recordHotkey:)),
-                        mtm,
-                    )
-                };
-                b.setTag(mode.index() as isize);
-                b
-            })
-            .collect();
+        let hotkey = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns("Record Shortcut"),
+                target,
+                Some(sel!(recordHotkey:)),
+                mtm,
+            )
+        };
         let hint = NSTextField::wrappingLabelWithString(
             &ns(
-                "Click a shortcut, then press the new keys. Delete clears it, Escape cancels. \
-                 Pressing the current mode's shortcut again goes back to Mac.",
+                "Click the shortcut, then press the new keys. Delete clears it, Escape cancels. \
+                 It switches to the second screen's device, and pressed again, back to the Mac.",
             ),
             mtm,
         );
@@ -210,13 +212,12 @@ impl SettingsWindow {
         let rows: Vec<Retained<NSArray<NSView>>> = vec![
             NSArray::from_retained_slice(&[label("Windows PC:"), view(&receiver)]),
             NSArray::from_retained_slice(&[empty(), view(&receiver_note)]),
-            NSArray::from_retained_slice(&[label("Monitor:"), view(&monitor)]),
+            NSArray::from_retained_slice(&[label("Second screen:"), view(&monitor)]),
+            NSArray::from_retained_slice(&[label("PC input:"), view(&pc_input)]),
             NSArray::from_retained_slice(&[label("PS5 input:"), view(&ps5_input)]),
             NSArray::from_retained_slice(&[label("Mac input:"), view(&mac_input)]),
             NSArray::from_retained_slice(&[label("PS5 audio from:"), view(&audio_input)]),
-            NSArray::from_retained_slice(&[label("Switch to Mac:"), view(&hotkeys[0])]),
-            NSArray::from_retained_slice(&[label("Switch to PC:"), view(&hotkeys[1])]),
-            NSArray::from_retained_slice(&[label("Switch to PS5:"), view(&hotkeys[2])]),
+            NSArray::from_retained_slice(&[label("Shortcut:"), view(&hotkey)]),
             NSArray::from_retained_slice(&[empty(), view(&hint)]),
             NSArray::from_retained_slice(&[empty(), view(&login)]),
         ];
@@ -229,16 +230,16 @@ impl SettingsWindow {
         grid.columnAtIndex(1)
             .setXPlacement(NSGridCellPlacement::Fill);
         grid.columnAtIndex(1).setWidth(260.0);
-        for b in hotkeys.iter().map(|b| view(b)).chain([view(&login)]) {
+        for b in [view(&hotkey), view(&login)] {
             if let Some(cell) = grid.cellForView(&b) {
                 cell.setXPlacement(NSGridCellPlacement::Leading);
             }
         }
         grid.rowAtIndex(1).setTopPadding(-4.0);
         grid.rowAtIndex(2).setTopPadding(12.0);
-        grid.rowAtIndex(6).setTopPadding(12.0);
-        grid.rowAtIndex(9).setTopPadding(-2.0);
-        grid.rowAtIndex(10).setTopPadding(12.0);
+        grid.rowAtIndex(7).setTopPadding(12.0);
+        grid.rowAtIndex(8).setTopPadding(-2.0);
+        grid.rowAtIndex(9).setTopPadding(12.0);
 
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -278,10 +279,11 @@ impl SettingsWindow {
             receiver,
             receiver_note,
             monitor,
+            pc_input,
             ps5_input,
             mac_input,
             audio_input,
-            hotkeys,
+            hotkey,
             login,
         }
     }
@@ -319,6 +321,7 @@ impl SettingsWindow {
         *self.handler.ivars().monitor_ids.borrow_mut() = ids;
 
         for (popup, value) in [
+            (&self.pc_input, settings.pc_input),
             (&self.ps5_input, settings.ps5_input),
             (&self.mac_input, settings.mac_input),
         ] {
@@ -344,9 +347,7 @@ impl SettingsWindow {
         fill(&self.audio_input, &titles, selected.unwrap_or(0));
         *self.handler.ivars().audio_names.borrow_mut() = names;
 
-        for mode in Mode::ALL {
-            self.set_hotkey_title(mode, settings, false);
-        }
+        self.set_hotkey_title(settings, false);
         self.login.setState(if start_on_login {
             NSControlStateValueOn
         } else {
@@ -374,15 +375,16 @@ impl SettingsWindow {
         self.receiver.stringValue().to_string()
     }
 
-    pub fn set_hotkey_title(&self, mode: Mode, settings: &Settings, recording: bool) {
+    pub fn set_hotkey_title(&self, settings: &Settings, recording: bool) {
         let title = if recording {
             "Type Shortcut…".to_string()
         } else {
-            settings.hotkeys[mode.index()]
+            settings
+                .hotkey
                 .map(|h| h.label())
                 .unwrap_or_else(|| "Record Shortcut".into())
         };
-        self.hotkeys[mode.index()].setTitle(&ns(&title));
+        self.hotkey.setTitle(&ns(&title));
     }
 
     pub fn is_visible(&self) -> bool {

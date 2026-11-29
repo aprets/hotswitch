@@ -128,9 +128,9 @@ enum UserEvent {
     ReleaseCapture(&'static str),
     UpdateAvailable(String),
     Menu(tray_icon::menu::MenuEvent),
-    /// A mode's shortcut, from the event tap.
-    Hotkey(Mode),
-    HotkeyRecorded(Mode, Recorded),
+    /// The shortcut, from the event tap.
+    Hotkey,
+    HotkeyRecorded(Recorded),
     Monitor(Report),
     /// The Mac is about to sleep.
     WillSleep,
@@ -664,38 +664,44 @@ fn set_display_asleep(asleep: bool) {
 
 /// Apple's Game Mode switch. It ships with full Xcode only, not the Command Line Tools.
 const GAME_POLICY: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl";
-/// Present while this app has Game Mode forced on, so a launch after a crash hands it back.
-const GAME_MODE_MARKER: &str = "game-mode-forced";
 
-/// Game Mode is forced on in PC and PS5 mode, whose sound plays through this Mac, for its lower
-/// Bluetooth latency to AirPods and controllers. A switch that changes it: `Some(true)` to force
-/// it, `Some(false)` to hand it back. PC to PS5 and back keeps it on, so it never flaps.
-fn game_mode_change(from: Mode, to: Mode) -> Option<bool> {
-    ((from == Mode::Mac) != (to == Mode::Mac)).then_some(to != Mode::Mac)
+/// macOS Game Mode, forced on for as long as Hotswitch runs (lower Bluetooth latency to AirPods
+/// and controllers) and handed back to macOS ("auto") when it stops. Mode changes never touch
+/// it. A crash leaves it on until the next launch forces it on again and the next quit hands
+/// it back.
+struct GameMode {
+    set: Box<dyn FnMut(&str) -> Result<(), &'static str>>,
+    forced: bool,
+    /// For the menu when it isn't forced, e.g. "Game Mode needs Xcode".
+    note: Option<&'static str>,
 }
 
-/// Force macOS Game Mode on, or hand it back to macOS ("auto"). Runs as the user, no root. Err
-/// is the note for the menu.
-fn force_game_mode(dir: &Path, on: bool) -> Result<(), &'static str> {
-    let setting = if on { "on" } else { "auto" };
-    if !Path::new(GAME_POLICY).is_file() {
-        // Without the tool nothing was forced, so there is nothing to hand back.
-        if !on {
-            return Ok(());
+impl GameMode {
+    fn start(mut set: Box<dyn FnMut(&str) -> Result<(), &'static str>>) -> Self {
+        let note = set("on").err();
+        GameMode {
+            set,
+            forced: note.is_none(),
+            note,
         }
+    }
+
+    fn stop(&mut self) {
+        if std::mem::replace(&mut self.forced, false) {
+            self.note = (self.set)("auto").err();
+        }
+    }
+}
+
+/// Runs `gamepolicyctl game-mode set <setting>` as the user, no root. Err is the menu's note.
+fn set_game_mode(setting: &str) -> Result<(), &'static str> {
+    if !Path::new(GAME_POLICY).is_file() {
         eprintln!("game mode: {GAME_POLICY} not found");
         return Err("Game Mode needs Xcode");
     }
     if settings::dry_run() {
         eprintln!("game mode dry run: would set {setting}");
         return Ok(());
-    }
-    let marker = dir.join(GAME_MODE_MARKER);
-    if on {
-        if let Err(e) = std::fs::write(&marker, "") {
-            eprintln!("game mode: can't save {}: {e}", marker.display());
-            return Err("Game Mode didn't turn on");
-        }
     }
     let failed = match std::process::Command::new(GAME_POLICY)
         .args(["game-mode", "set", setting])
@@ -710,19 +716,45 @@ fn force_game_mode(dir: &Path, on: bool) -> Result<(), &'static str> {
         )),
         Err(e) => Some(e.to_string()),
     };
-    if let Some(why) = failed {
-        eprintln!("game mode: set {setting} failed: {why}");
-        return Err(if on {
-            "Game Mode didn't turn on"
-        } else {
-            "Game Mode is still forced on"
-        });
+    match failed {
+        None => {
+            eprintln!("game mode: {setting}");
+            Ok(())
+        }
+        Some(why) => {
+            eprintln!("game mode: set {setting} failed: {why}");
+            Err(if setting == "on" {
+                "Game Mode didn't turn on"
+            } else {
+                "Game Mode is still forced on"
+            })
+        }
     }
-    eprintln!("game mode: {setting}");
-    if !on {
-        let _ = std::fs::remove_file(&marker);
+}
+
+/// The shortcut's target: the second screen's device from the Mac, the Mac from anywhere else.
+fn toggle_target(mode: Mode, device: Option<Mode>) -> Option<Mode> {
+    if mode == Mode::Mac {
+        device
+    } else {
+        Some(Mode::Mac)
     }
-    Ok(())
+}
+
+/// Which device the second screen shows; None is the Mac. The device in use always has it.
+/// Otherwise the chosen device keeps it while it's available (the PC is on, the PS5 is on
+/// this desk's switch output), except on a Mac whose only screen it is: there it waits for
+/// the shortcut.
+fn screen_owner(
+    mode: Mode,
+    device: Option<Mode>,
+    one_screen: bool,
+    available: bool,
+) -> Option<Mode> {
+    if mode != Mode::Mac {
+        return Some(mode);
+    }
+    device.filter(|_| available && !one_screen)
 }
 
 fn run_hook(kind: HookKind, wait: bool, args: &[&str]) {
@@ -1187,9 +1219,9 @@ struct TapContext {
     accum_dy: Arc<Mutex<f64>>,
     capture_anchor: Arc<Mutex<Option<CGPoint>>>,
     socket: Arc<UdpSocket>,
-    hotkeys: Arc<Mutex<[Option<Hotkey>; 3]>>,
-    /// 0, or the index + 1 of the mode whose shortcut the settings window is recording.
-    recording: Arc<AtomicU8>,
+    hotkey: Arc<Mutex<Option<Hotkey>>>,
+    /// The settings window is recording the shortcut.
+    recording: Arc<AtomicBool>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -1238,8 +1270,7 @@ fn create_event_tap(ctx: &TapContext) -> Option<CGEventTap<'static>> {
             let keycode = cg_ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
             let hotkey = Hotkey::from_event(keycode, cg_ev.get_flags());
 
-            let recording = ctx.recording.load(Ordering::SeqCst) as usize;
-            if let Some(&mode) = recording.checked_sub(1).and_then(|i| Mode::ALL.get(i)) {
+            if ctx.recording.load(Ordering::SeqCst) {
                 let plain = !(hotkey.ctrl || hotkey.option || hotkey.shift || hotkey.command);
                 let result = match keycode {
                     KEY_ESCAPE if plain => Some(Recorded::Cancel),
@@ -1248,23 +1279,15 @@ fn create_event_tap(ctx: &TapContext) -> Option<CGEventTap<'static>> {
                     _ => None,
                 };
                 if let Some(result) = result {
-                    ctx.recording.store(0, Ordering::SeqCst);
-                    let _ = ctx
-                        .proxy
-                        .send_event(UserEvent::HotkeyRecorded(mode, result));
+                    ctx.recording.store(false, Ordering::SeqCst);
+                    let _ = ctx.proxy.send_event(UserEvent::HotkeyRecorded(result));
                 }
                 return CallbackResult::Drop;
             }
 
-            let mode = ctx
-                .hotkeys
-                .lock()
-                .unwrap()
-                .iter()
-                .position(|h| h.as_ref() == Some(&hotkey));
-            if let Some(i) = mode {
+            if *ctx.hotkey.lock().unwrap() == Some(hotkey) {
                 if cg_ev.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) == 0 {
-                    let _ = ctx.proxy.send_event(UserEvent::Hotkey(Mode::ALL[i]));
+                    let _ = ctx.proxy.send_event(UserEvent::Hotkey);
                 }
                 return CallbackResult::Drop;
             }
@@ -1499,10 +1522,7 @@ fn main() {
             Err(err) => eprintln!("ignoring invalid receiver address argument: {err}"),
         }
     }
-    if support_dir.join(GAME_MODE_MARKER).exists() {
-        eprintln!("game mode: still forced from the last run");
-        let _ = force_game_mode(&support_dir, false);
-    }
+    let game_mode = GameMode::start(Box::new(set_game_mode));
     if let Err(e) = settings.save(&support_dir) {
         eprintln!("settings: failed to save: {e}");
     }
@@ -1684,8 +1704,8 @@ fn main() {
         accum_dy: accum_dy.clone(),
         capture_anchor: capture_anchor.clone(),
         socket: Arc::new(socket.try_clone().expect("Failed to clone socket")),
-        hotkeys: Arc::new(Mutex::new(settings.hotkeys)),
-        recording: Arc::new(AtomicU8::new(0)),
+        hotkey: Arc::new(Mutex::new(settings.hotkey)),
+        recording: Arc::new(AtomicBool::new(false)),
         proxy: proxy.clone(),
     };
     let tap = create_event_tap(&tap_ctx);
@@ -1708,7 +1728,11 @@ fn main() {
 
     let ui = MenuUi {
         menu: Menu::new(),
-        modes: Mode::ALL.map(|mode| CheckMenuItem::new(mode.label(), true, false, None)),
+        toggle_item: MenuItem::new("", true, None),
+        devices: [Mode::Windows, Mode::Ps5].map(|mode| {
+            let label = format!("Second screen: {}", mode.label());
+            (mode, CheckMenuItem::new(label, true, false, None))
+        }),
         monitor_line: MenuItem::new("", false, None),
         level_line: MenuItem::new("", false, None),
         route_line: MenuItem::new("", false, None),
@@ -1726,32 +1750,8 @@ fn main() {
             true,
             Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyQ)),
         ),
-        ps5_shown: false,
-        access_shown: false,
+        layout: None,
     };
-    if settings::dry_run() {
-        let _ = ui.menu.append_items(&[
-            &MenuItem::new("Dry run: monitors simulated, hooks off", false, None),
-            &PredefinedMenuItem::separator(),
-        ]);
-    }
-    for (item, mode) in ui.modes.iter().zip(Mode::ALL) {
-        if settings.has_mode(mode) {
-            let _ = ui.menu.append(item);
-        }
-    }
-    let _ = ui.menu.append(&PredefinedMenuItem::separator());
-    if settings.has_mode(Mode::Windows) {
-        let _ = ui.menu.append(&ui.pc_line);
-    }
-    let _ = ui.menu.append_items(&[
-        &PredefinedMenuItem::separator(),
-        &ui.settings_item,
-        &ui.log_item,
-        &ui.update_item,
-        &PredefinedMenuItem::separator(),
-        &ui.quit_item,
-    ]);
 
     let menu_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(move |evt| {
@@ -1771,6 +1771,7 @@ fn main() {
         mtm,
         support_dir,
         mode: Mode::Mac,
+        screen: None,
         monitor_jobs,
         receiver_generation,
         display_check_at: None,
@@ -1793,7 +1794,6 @@ fn main() {
         settings_window: None,
         proxy,
         login_checked: is_login_item(),
-        receiver_hook_active: false,
         flash_until: None,
         reset_update_at: None,
         next_tick: None,
@@ -1803,31 +1803,27 @@ fn main() {
         switch_active: None,
         entering_ps5: None,
         switch_note: None,
-        game_mode_note: None,
+        game_mode,
         quitting: false,
         power_activity: Some(power_activity),
         log_file_path,
         _lifecycle_guard: (workspace_center, distributed_center, lifecycle_observer),
     };
 
+    app.refresh_screen();
     app.refresh_menu();
     app.schedule_tick();
 
     event_loop.run(move |event, _, control_flow| app.handle(event, control_flow));
 }
 
-/// Items above the modes: the dry-run line and its separator.
-fn menu_top() -> usize {
-    if settings::dry_run() {
-        2
-    } else {
-        0
-    }
-}
-
 struct MenuUi {
     menu: Menu,
-    modes: [CheckMenuItem; 3],
+    /// "Switch to PC", "Switch to PS5" or "Back to Mac", with the shortcut.
+    toggle_item: MenuItem,
+    /// "Second screen: PC" and "Second screen: PS5"; only this Mac's devices are shown.
+    devices: [(Mode, CheckMenuItem); 2],
+    /// The second screen, with any switch or Game Mode note.
     monitor_line: MenuItem,
     level_line: MenuItem,
     route_line: MenuItem,
@@ -1837,15 +1833,18 @@ struct MenuUi {
     log_item: MenuItem,
     update_item: MenuItem,
     quit_item: MenuItem,
-    ps5_shown: bool,
-    access_shown: bool,
+    /// What the menu was last laid out for: the PS5 audio lines, the Accessibility item.
+    layout: Option<(bool, bool)>,
 }
 
 struct App {
     mtm: MainThreadMarker,
     support_dir: PathBuf,
     settings: Settings,
+    /// Where the keyboard, mouse and sound are: the Mac, or the second screen's device.
     mode: Mode,
+    /// The device the second screen was last handed to; None is the Mac.
+    screen: Option<Mode>,
     socket: UdpSocket,
     tap_ctx: TapContext,
     tap: Option<CGEventTap<'static>>,
@@ -1863,7 +1862,7 @@ struct App {
     input_watch: Option<(usize, Instant)>,
     torn_down: bool,
     monitor_line: String,
-    /// PS5 mode is waiting for the microphone prompt before switching the monitor away.
+    /// PS5 mode is waiting for the microphone prompt before switching the screen away.
     awaiting_mic: Option<Instant>,
     ui: MenuUi,
     tray: TrayIcon,
@@ -1871,7 +1870,6 @@ struct App {
     settings_window: Option<SettingsWindow>,
     proxy: EventLoopProxy<UserEvent>,
     login_checked: bool,
-    receiver_hook_active: bool,
     flash_until: Option<Instant>,
     reset_update_at: Option<Instant>,
     next_tick: Option<Instant>,
@@ -1886,8 +1884,7 @@ struct App {
     entering_ps5: Option<Instant>,
     /// Shown with the monitor line, e.g. "HDMI switch not reachable".
     switch_note: Option<String>,
-    /// Shown with the PS5 or PC line when Game Mode isn't forced, e.g. "Game Mode needs Xcode".
-    game_mode_note: Option<&'static str>,
+    game_mode: GameMode,
     quitting: bool,
     power_activity: Option<PowerActivity>,
     log_file_path: PathBuf,
@@ -1951,8 +1948,10 @@ impl App {
         }
         if self.display_check_at.is_some_and(|t| now >= t) {
             self.display_check_at = None;
-            // Only acts on an owed hand-back; a refused take is never retried on its own.
+            // Retries an owed hand-back, then a take that found no monitor, and notices a
+            // monitor plugged in or out.
             let _ = self.monitor_jobs.send(Job::Reconcile);
+            self.refresh_screen();
         }
         if self.entering_ps5.is_some_and(|t| now >= t) {
             eprintln!("hdmi switch: no confirmation, entering PS5 mode anyway");
@@ -1989,14 +1988,17 @@ impl App {
     fn on_user_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::StateChanged => {
-                let receiver_is_connected = self.receiver_connected.load(Ordering::SeqCst);
-                if receiver_is_connected && !self.receiver_hook_active {
-                    self.receiver_hook_active = true;
+                let connected = self.receiver_connected.load(Ordering::SeqCst);
+                if connected {
                     run_hook(HookKind::ReceiverConnected, false, &[]);
-                } else if !receiver_is_connected && self.receiver_hook_active {
-                    self.receiver_hook_active = false;
+                } else {
                     run_hook(HookKind::ReceiverDisconnected, false, &[]);
+                    // A PC that went off gives the keyboard, mouse and screen back.
+                    if self.mode == Mode::Windows {
+                        self.apply_mode(Mode::Mac);
+                    }
                 }
+                self.refresh_screen();
                 self.refresh_menu();
                 self.refresh_settings_note();
             }
@@ -2005,25 +2007,21 @@ impl App {
             }
             UserEvent::ReleaseCapture(reason) => {
                 if self.release_capture(reason) && self.mode == Mode::Windows {
-                    self.mode = Mode::Mac;
-                    // PC mode ended without apply_mode, so Game Mode goes back here.
-                    self.game_mode_note = force_game_mode(&self.support_dir, false).err();
-                    run_hook(HookKind::ModeChanged, false, &["windows", "mac"]);
-                    self.refresh_menu();
+                    self.apply_mode(Mode::Mac);
                 }
             }
-            UserEvent::Hotkey(mode) => self.switch_to(mode, true),
-            UserEvent::HotkeyRecorded(mode, result) => self.hotkey_recorded(mode, result),
+            UserEvent::Hotkey => self.toggle(),
+            UserEvent::HotkeyRecorded(result) => self.hotkey_recorded(result),
             UserEvent::Monitor(result) => self.monitor_result(result),
             UserEvent::Settings(action) => self.settings_action(action),
             UserEvent::AudioDevicesChanged => {
                 self.audio_check_at = Some(Instant::now() + AUDIO_SETTLE);
             }
-            // Sleep ends PS5 mode: its audio stops anyway. If the hand-back can't finish
-            // before the Mac sleeps, it is owed and runs after wake.
+            // Sleep ends PS5 mode: its audio stops anyway. If a hand-back can't finish before
+            // the Mac sleeps, it is owed and runs after wake.
             UserEvent::WillSleep => {
                 if self.mode == Mode::Ps5 {
-                    self.switch_to(Mode::Mac, false);
+                    self.switch_to(Mode::Mac);
                 }
             }
             UserEvent::DisplaysChanged => {
@@ -2045,8 +2043,12 @@ impl App {
     }
 
     fn menu_event(&mut self, me: MenuEvent) {
-        if let Some(i) = self.ui.modes.iter().position(|m| m.id() == &me.id) {
-            self.switch_to(Mode::ALL[i], false);
+        let picked = self.ui.devices.iter().find(|(_, item)| item.id() == &me.id);
+        if let Some(&(device, _)) = picked {
+            self.pick_device(device);
+            self.refresh_menu();
+        } else if me.id == *self.ui.toggle_item.id() {
+            self.toggle();
             self.refresh_menu();
         } else if me.id == *self.ui.quit_item.id() {
             self.teardown("quit");
@@ -2070,13 +2072,36 @@ impl App {
         }
     }
 
-    /// `toggle`: a shortcut for the current mode goes back to Mac.
-    fn switch_to(&mut self, requested: Mode, toggle: bool) {
-        let target = if toggle && requested == self.mode {
-            Mode::Mac
+    /// The shortcut, or its menu item: from the Mac to the second screen's device, and back.
+    /// Pressed again while the switch is still bringing the PS5 here, it stays on the Mac.
+    fn toggle(&mut self) {
+        let target = if self.entering_ps5.is_some() {
+            Some(Mode::Mac)
         } else {
-            requested
+            toggle_target(self.mode, self.settings.device())
         };
+        if let Some(target) = target {
+            self.switch_to(target);
+        }
+    }
+
+    /// The menu's "Second screen" choice. Leaves the device in use first, then hands the
+    /// screen to the new one if it can have it. Choosing the PS5 on a desk with another
+    /// screen also brings it here on the switch, so there's a picture to show.
+    fn pick_device(&mut self, device: Mode) {
+        if self.settings.device() == Some(device) {
+            return;
+        }
+        self.switch_to(Mode::Mac);
+        self.settings.second_screen = device;
+        self.save();
+        if device == Mode::Ps5 && !self.one_screen() {
+            self.select_switch();
+        }
+        self.refresh_screen();
+    }
+
+    fn switch_to(&mut self, target: Mode) {
         // Changed their mind while the switch was still moving the PS5 here.
         if target != Mode::Ps5 && self.entering_ps5.take().is_some() {
             self.release_switch(false);
@@ -2094,15 +2119,91 @@ impl App {
         if target == Mode::Ps5 && self.begin_ps5() {
             return;
         }
-        // Leaving PS5 mode by this Mac's own hand (shortcut, menu, sleep) frees the switch.
-        let releasing = self.mode == Mode::Ps5;
         self.apply_mode(target);
-        if releasing {
-            self.release_switch(false);
+    }
+
+    /// Whether the second screen's device can have the screen now.
+    fn available(&self, device: Mode) -> bool {
+        match device {
+            Mode::Mac => true,
+            Mode::Windows => self.receiver_connected.load(Ordering::SeqCst),
+            // With a switch, only while it sends the PS5 to this desk.
+            Mode::Ps5 => match &self.switch {
+                None => true,
+                Some(switch) => self.switch_active.as_deref() == Some(switch.output()),
+            },
         }
     }
 
-    /// Ask the switch for this Mac's output. True while waiting for it to confirm.
+    /// The second screen is this Mac's only external screen (or display sleep, which darkens
+    /// every screen, is how it's handed over), so it only follows the shortcut. Registry and
+    /// display list only; nothing is sent to a monitor.
+    fn one_screen(&self) -> bool {
+        if self.settings.monitor_control == MonitorControl::DisplaySleep {
+            return true;
+        }
+        let found = ddc::Layout::read().found();
+        match ddc::resolve(&found, self.settings.monitor.as_deref()) {
+            Ok(target) => ddc::only_external(&target, &ddc::screens()),
+            // No monitor to hand over: nothing happens on its own.
+            Err(_) => true,
+        }
+    }
+
+    /// Hand the second screen to whoever should have it now, if that changed. Runs on every
+    /// change that matters (mode, choice, PC, switch, displays); nothing polls.
+    fn refresh_screen(&mut self) {
+        let device = self.settings.device();
+        let available = device.is_some_and(|d| self.available(d));
+        let want = screen_owner(self.mode, device, self.one_screen(), available);
+        if want == self.screen {
+            return;
+        }
+        // Keep the screen until the microphone prompt has been answered on it.
+        if want.is_some() && self.awaiting_mic.is_some() {
+            self.monitor_line = "Allow the microphone to continue".into();
+            self.refresh_status_lines();
+            return;
+        }
+        let from = std::mem::replace(&mut self.screen, want);
+        eprintln!("screen: {from:?} -> {want:?}");
+        match want {
+            Some(device) => self.take_monitor(self.settings.monitor_input(device)),
+            // The worker hands back whatever it holds, using the claim's own monitor and inputs.
+            None => {
+                if self.settings.monitor_control == MonitorControl::DisplaySleep {
+                    set_display_asleep(false);
+                }
+                self.monitor_line.clear();
+                let _ = self.monitor_jobs.send(Job::Want(Want::Release));
+            }
+        }
+        // Nobody here watches the PS5 any more: free the switch, if it still shows this desk.
+        if from == Some(Mode::Ps5) && want != Some(Mode::Ps5) {
+            self.release_switch(false);
+        }
+        self.refresh_status_lines();
+    }
+
+    /// Ask the switch for this Mac's output, without waiting for it.
+    fn select_switch(&mut self) {
+        let Some(switch) = self.switch.clone() else {
+            return;
+        };
+        if self.switch_active.as_deref() == Some(switch.output()) {
+            return;
+        }
+        eprintln!("hdmi switch: selecting {}", switch.output());
+        self.switch_note = None;
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let result = switch.select(switch.output());
+            let _ = proxy.send_event(UserEvent::SwitchSelected(result));
+        });
+    }
+
+    /// Ask the switch for this Mac's output before entering PS5 mode. True while waiting for
+    /// it to confirm.
     fn begin_ps5(&mut self) -> bool {
         let Some(switch) = self.switch.clone() else {
             return false;
@@ -2110,17 +2211,10 @@ impl App {
         if self.switch_active.as_deref() == Some(switch.output()) {
             return false;
         }
-        if self.entering_ps5.is_some() {
-            return true;
+        if self.entering_ps5.is_none() {
+            self.entering_ps5 = Some(Instant::now() + SWITCH_CONFIRM);
+            self.select_switch();
         }
-        eprintln!("hdmi switch: selecting {}", switch.output());
-        self.switch_note = None;
-        self.entering_ps5 = Some(Instant::now() + SWITCH_CONFIRM);
-        let proxy = self.proxy.clone();
-        thread::spawn(move || {
-            let result = switch.select(switch.output());
-            let _ = proxy.send_event(UserEvent::SwitchSelected(result));
-        });
         true
     }
 
@@ -2132,7 +2226,8 @@ impl App {
 
     /// The switch reported its live output. It confirms a pending entry, and makes this Mac
     /// leave PS5 mode when the PS5 went elsewhere. It never enters PS5 mode, and leaving this
-    /// way never changes the switch.
+    /// way never changes the switch. The second screen follows: a PS5 sent here can have it,
+    /// one sent elsewhere gives it back.
     fn switch_output(&mut self, output: String) {
         eprintln!("hdmi switch: live output {output}");
         self.switch_active = Some(output.clone());
@@ -2145,10 +2240,12 @@ impl App {
             eprintln!("hdmi switch: the PS5 went to {output}, leaving PS5 mode");
             self.apply_mode(Mode::Mac);
         }
+        self.refresh_screen();
+        self.refresh_menu();
     }
 
-    /// After leaving PS5 mode by this Mac's own hand: send the switch back to the TV, if it
-    /// still shows this Mac's output.
+    /// Once nobody here uses the PS5: send the switch back to the TV, if it still shows this
+    /// Mac's output.
     fn release_switch(&mut self, wait: bool) {
         let Some(switch) = self.switch.clone() else {
             return;
@@ -2171,7 +2268,7 @@ impl App {
         }
     }
 
-    /// Carry out a mode change: capture, audio route and monitor input.
+    /// Carry out a mode change: capture, audio route, then the second screen.
     fn apply_mode(&mut self, target: Mode) {
         let from = self.mode;
         eprintln!("mode: {} -> {}", from.key(), target.key());
@@ -2179,40 +2276,16 @@ impl App {
             self.release_capture("mode switch");
         }
         self.mode = target;
-        if let Some(on) = game_mode_change(from, target) {
-            self.game_mode_note = force_game_mode(&self.support_dir, on).err();
-        }
 
         // Audio follows the mode's route; the UDP listener runs regardless.
         self.passthrough = None;
         self.passthrough_error = None;
         self.awaiting_mic = None;
-        let wants_passthrough = self.wants_passthrough();
-        if wants_passthrough {
+        if self.wants_passthrough() {
             self.start_passthrough();
-        }
-
-        // Monitor input.
-        match self.settings.monitor_input(target) {
-            Some(input) => {
-                if wants_passthrough && matches!(passthrough::mic_access(), MicAccess::Undetermined)
-                {
-                    passthrough::request_mic_access();
-                    self.awaiting_mic = Some(Instant::now());
-                    self.monitor_line = "Allow the microphone to continue".into();
-                } else {
-                    self.take_monitor(input);
-                }
-            }
-            // The worker hands back whatever it holds, using the claim's own monitor and inputs.
-            None => {
-                if from == Mode::Ps5
-                    && self.settings.monitor_control == MonitorControl::DisplaySleep
-                {
-                    self.monitor_line.clear();
-                    set_display_asleep(false);
-                }
-                let _ = self.monitor_jobs.send(Job::Want(Want::Release));
+            if matches!(passthrough::mic_access(), MicAccess::Undetermined) {
+                passthrough::request_mic_access();
+                self.awaiting_mic = Some(Instant::now());
             }
         }
 
@@ -2230,11 +2303,12 @@ impl App {
             &self.app_state,
         );
         run_hook(HookKind::ModeChanged, false, &[from.key(), target.key()]);
+        self.refresh_screen();
         self.refresh_menu();
         self.schedule_tick();
     }
 
-    /// The monitor and input are fixed here; later Settings edits don't change this request.
+    /// The monitor and inputs are fixed here; later Settings edits don't change this request.
     fn take_monitor(&mut self, input: u16) {
         match self.settings.monitor_control {
             MonitorControl::Ddc => {
@@ -2323,9 +2397,7 @@ impl App {
             let decided = !matches!(passthrough::mic_access(), MicAccess::Undetermined);
             if decided || since.elapsed() > Duration::from_secs(60) {
                 self.awaiting_mic = None;
-                if let Some(input) = self.settings.monitor_input(self.mode) {
-                    self.take_monitor(input);
-                }
+                self.refresh_screen();
             }
         }
         if let Some(p) = &self.passthrough {
@@ -2373,31 +2445,27 @@ impl App {
             Report::Released { name, input } => {
                 format!("{name} back on {}", ddc::input_name(input))
             }
-            Report::Refused(e) => e,
+            Report::Refused(e) => {
+                // The take didn't happen: tried again at the next change (a monitor plugged
+                // back in, the PC coming back), never in a loop.
+                self.screen = None;
+                e
+            }
             Report::Owed(e) => e,
         };
         self.refresh_status_lines();
     }
 
-    fn hotkey_recorded(&mut self, mode: Mode, result: Recorded) {
+    fn hotkey_recorded(&mut self, result: Recorded) {
         match result {
-            Recorded::Set(hotkey) => {
-                for h in self.settings.hotkeys.iter_mut() {
-                    if *h == Some(hotkey) {
-                        *h = None;
-                    }
-                }
-                self.settings.hotkeys[mode.index()] = Some(hotkey);
-            }
-            Recorded::Clear => self.settings.hotkeys[mode.index()] = None,
+            Recorded::Set(hotkey) => self.settings.hotkey = Some(hotkey),
+            Recorded::Clear => self.settings.hotkey = None,
             Recorded::Cancel => {}
         }
-        *self.tap_ctx.hotkeys.lock().unwrap() = self.settings.hotkeys;
+        *self.tap_ctx.hotkey.lock().unwrap() = self.settings.hotkey;
         self.save();
         if let Some(window) = &self.settings_window {
-            for m in Mode::ALL {
-                window.set_hotkey_title(m, &self.settings, false);
-            }
+            window.set_hotkey_title(&self.settings, false);
         }
         self.refresh_menu();
     }
@@ -2425,6 +2493,11 @@ impl App {
             Action::Monitor(id) => {
                 self.settings.monitor = id;
                 self.save();
+                self.refresh_screen();
+            }
+            Action::PcInput(input) => {
+                self.settings.pc_input = input;
+                self.save();
             }
             Action::Ps5Input(input) => {
                 self.settings.ps5_input = input;
@@ -2442,19 +2515,10 @@ impl App {
                     self.start_passthrough();
                 }
             }
-            Action::RecordHotkey(mode) => {
-                let previous = self
-                    .tap_ctx
-                    .recording
-                    .swap(mode.index() as u8 + 1, Ordering::SeqCst);
+            Action::RecordHotkey => {
+                self.tap_ctx.recording.store(true, Ordering::SeqCst);
                 if let Some(window) = &self.settings_window {
-                    if let Some(&prev) = (previous as usize)
-                        .checked_sub(1)
-                        .and_then(|i| Mode::ALL.get(i))
-                    {
-                        window.set_hotkey_title(prev, &self.settings, false);
-                    }
-                    window.set_hotkey_title(mode, &self.settings, true);
+                    window.set_hotkey_title(&self.settings, true);
                 }
             }
             Action::StartOnLogin(on) => {
@@ -2463,7 +2527,7 @@ impl App {
                 }
             }
             Action::Closed => {
-                self.tap_ctx.recording.store(0, Ordering::SeqCst);
+                self.tap_ctx.recording.store(false, Ordering::SeqCst);
                 if let Some(text) = self.settings_window.as_ref().map(|w| w.receiver_text()) {
                     if !text.trim().is_empty()
                         && Some(text.trim()) != self.settings.receiver.as_deref()
@@ -2487,7 +2551,7 @@ impl App {
             }
             Ok(addr) => {
                 if self.mode == Mode::Windows {
-                    self.switch_to(Mode::Mac, false);
+                    self.switch_to(Mode::Mac);
                 }
                 // All clones share this socket, so heartbeats and input follow the new address.
                 if let Err(e) = self.socket.connect(&addr) {
@@ -2495,6 +2559,7 @@ impl App {
                     return;
                 }
                 eprintln!("receiver address changed to {addr}");
+                let was_connected = self.receiver_connected.load(Ordering::SeqCst);
                 // Forget the old receiver: not connected until the new one answers.
                 start_new_receiver(&self.receiver_generation, &self.receiver_connected);
                 store_state(
@@ -2502,13 +2567,13 @@ impl App {
                     &self.receiver_connected,
                     &self.app_state,
                 );
-                if self.receiver_hook_active {
-                    self.receiver_hook_active = false;
+                if was_connected {
                     run_hook(HookKind::ReceiverDisconnected, false, &[]);
                 }
                 self.settings.receiver = Some(addr);
                 self.save();
                 note(self, "Saved. Looking for the PC…", false);
+                self.refresh_screen();
                 self.refresh_menu();
             }
             Err(message) => note(self, message, true),
@@ -2560,15 +2625,15 @@ impl App {
                 "monitor: hand-back still running at {reason}; it is owed to the next launch"
             );
         }
-        if self.mode == Mode::Ps5 && self.settings.monitor_control == MonitorControl::DisplaySleep {
+        if self.screen.is_some() && self.settings.monitor_control == MonitorControl::DisplaySleep {
             set_display_asleep(false);
         }
-        if self.mode != Mode::Mac {
-            let _ = force_game_mode(&self.support_dir, false);
-        }
-        if self.mode == Mode::Ps5 || self.entering_ps5.take().is_some() {
+        self.game_mode.stop();
+        let ps5_here = self.mode == Mode::Ps5 || self.screen == Some(Mode::Ps5);
+        if self.entering_ps5.take().is_some() || ps5_here {
             self.release_switch(true);
         }
+        self.screen = None;
         if self.mode != Mode::Mac {
             run_hook(HookKind::ModeChanged, true, &[self.mode.key(), "mac"]);
             self.mode = Mode::Mac;
@@ -2576,8 +2641,7 @@ impl App {
         if let Some(activity) = self.power_activity.take() {
             activity.stop();
         }
-        if self.receiver_hook_active {
-            self.receiver_hook_active = false;
+        if self.receiver_connected.load(Ordering::SeqCst) {
             run_hook(HookKind::ReceiverDisconnected, true, &[]);
         }
     }
@@ -2589,85 +2653,108 @@ impl App {
     }
 
     fn pc_status(&self) -> String {
-        let status = match (
+        match (
             &self.settings.receiver,
             self.receiver_connected.load(Ordering::SeqCst),
         ) {
             (None, _) => "No PC address set".into(),
             (Some(_), true) => "PC connected".into(),
             (Some(addr), false) => format!("PC not reachable at {addr}"),
-        };
-        match self.game_mode_note {
-            Some(note) if self.mode == Mode::Windows => format!("{status} · {note}"),
-            _ => status,
         }
     }
 
     fn refresh_menu(&mut self) {
-        let connected = self.receiver_connected.load(Ordering::SeqCst);
-        for (item, mode) in self.ui.modes.iter().zip(Mode::ALL) {
-            item.set_checked(mode == self.mode);
-            item.set_enabled(
-                mode != Mode::Windows
-                    || self.mode == Mode::Windows
-                    || (connected && self.tap.is_some()),
-            );
-            let _ = item
-                .set_accelerator(self.settings.hotkeys[mode.index()].and_then(|h| h.accelerator()));
+        let device = self.settings.device();
+        let (title, ready) = match (self.mode, device) {
+            (Mode::Mac, Some(d)) => (
+                format!("Switch to {}", d.label()),
+                d != Mode::Windows
+                    || (self.receiver_connected.load(Ordering::SeqCst) && self.tap.is_some()),
+            ),
+            (Mode::Mac, None) => ("Switch".into(), false),
+            _ => ("Back to Mac".into(), true),
+        };
+        self.ui.toggle_item.set_text(title);
+        self.ui.toggle_item.set_enabled(ready);
+        let _ = self
+            .ui
+            .toggle_item
+            .set_accelerator(self.settings.hotkey.and_then(|h| h.accelerator()));
+        for (mode, item) in &self.ui.devices {
+            item.set_checked(device == Some(*mode));
         }
 
-        // PS5 status lines sit between the modes and the PC line, only in PS5 mode.
-        let ps5 = self.mode == Mode::Ps5;
-        if ps5 != self.ui.ps5_shown {
-            let lines: [&dyn IsMenuItem; 3] = [
-                &self.ui.monitor_line,
-                &self.ui.level_line,
-                &self.ui.route_line,
-            ];
-            if ps5 {
-                let _ = self.ui.menu.insert_items(&lines, self.status_top());
-            } else {
-                for line in lines {
-                    let _ = self.ui.menu.remove(line);
-                }
-            }
-            self.ui.ps5_shown = ps5;
-        }
-        let need_access = self.tap.is_none();
-        if need_access != self.ui.access_shown {
-            if need_access {
-                let pc_line = usize::from(self.settings.has_mode(Mode::Windows));
-                let at = self.status_top() + if ps5 { 3 } else { 0 } + pc_line;
-                let _ = self.ui.menu.insert(&self.ui.access_item, at);
-            } else {
-                let _ = self.ui.menu.remove(&self.ui.access_item);
-            }
-            self.ui.access_shown = need_access;
+        let layout = (self.mode == Mode::Ps5, self.tap.is_none());
+        if self.ui.layout != Some(layout) {
+            self.ui.layout = Some(layout);
+            self.lay_out_menu(layout);
         }
         self.ui.pc_line.set_text(self.pc_status());
         self.refresh_status_lines();
         self.refresh_icon();
     }
 
-    /// Where the status lines start: after the dry-run line, this Mac's modes and a separator.
-    fn status_top(&self) -> usize {
-        let modes = Mode::ALL
-            .iter()
-            .filter(|m| self.settings.has_mode(**m))
-            .count();
-        menu_top() + modes + 1
+    /// Rebuild the menu's items in order; only when what's shown changes.
+    fn lay_out_menu(&self, (ps5, need_access): (bool, bool)) {
+        let ui = &self.ui;
+        while ui.menu.remove_at(0).is_some() {}
+        let add = |item: &dyn IsMenuItem| {
+            let _ = ui.menu.append(item);
+        };
+        let separator = || add(&PredefinedMenuItem::separator());
+        if settings::dry_run() {
+            add(&MenuItem::new(
+                "Dry run: monitors simulated, hooks off",
+                false,
+                None,
+            ));
+            separator();
+        }
+        add(&ui.toggle_item);
+        separator();
+        for (mode, item) in &ui.devices {
+            if self.settings.has_mode(*mode) {
+                add(item);
+            }
+        }
+        separator();
+        add(&ui.monitor_line);
+        if ps5 {
+            add(&ui.level_line);
+            add(&ui.route_line);
+        }
+        if self.settings.has_mode(Mode::Windows) {
+            add(&ui.pc_line);
+        }
+        if need_access {
+            add(&ui.access_item);
+        }
+        separator();
+        add(&ui.settings_item);
+        add(&ui.log_item);
+        add(&ui.update_item);
+        separator();
+        add(&ui.quit_item);
     }
 
     fn refresh_status_lines(&self) {
-        if !self.ui.ps5_shown {
+        let screen = match (self.monitor_line.as_str(), self.screen) {
+            ("", None) => "Second screen on the Mac".to_string(),
+            ("", Some(device)) => format!("Second screen on the {}", device.label()),
+            (line, _) => line.to_string(),
+        };
+        let line: Vec<&str> = [
+            Some(screen.as_str()),
+            self.switch_note.as_deref(),
+            self.game_mode.note,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        self.ui.monitor_line.set_text(line.join(" · "));
+        if self.mode != Mode::Ps5 {
             return;
         }
-        let monitor = Some(self.monitor_line.as_str()).filter(|l| !l.is_empty());
-        let line: Vec<&str> = [monitor, self.switch_note.as_deref(), self.game_mode_note]
-            .into_iter()
-            .flatten()
-            .collect();
-        self.ui.monitor_line.set_text(line.join(" · "));
         let (level, route) = match (&self.passthrough, &self.passthrough_error) {
             (Some(p), _) => {
                 let status = p.status();
@@ -2721,16 +2808,91 @@ impl App {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use Mode::{Mac, Ps5, Windows};
+
     #[test]
-    fn game_mode_is_forced_outside_mac_mode_and_never_flaps() {
-        use Mode::{Mac, Ps5, Windows};
-        assert_eq!(game_mode_change(Mac, Ps5), Some(true));
-        assert_eq!(game_mode_change(Mac, Windows), Some(true));
-        assert_eq!(game_mode_change(Ps5, Windows), None, "stays on");
-        assert_eq!(game_mode_change(Windows, Ps5), None, "stays on");
-        assert_eq!(game_mode_change(Ps5, Mac), Some(false));
-        assert_eq!(game_mode_change(Windows, Mac), Some(false));
-        assert_eq!(game_mode_change(Mac, Mac), None);
+    fn the_shortcut_toggles_between_the_mac_and_the_chosen_device() {
+        assert_eq!(toggle_target(Mac, Some(Windows)), Some(Windows));
+        assert_eq!(toggle_target(Windows, Some(Windows)), Some(Mac));
+        assert_eq!(toggle_target(Mac, Some(Ps5)), Some(Ps5));
+        assert_eq!(toggle_target(Ps5, Some(Ps5)), Some(Mac));
+        // Whatever is in use, the shortcut always gets back to the Mac.
+        assert_eq!(toggle_target(Windows, Some(Ps5)), Some(Mac));
+        assert_eq!(toggle_target(Mac, None), None);
+    }
+
+    #[test]
+    fn the_chosen_device_keeps_the_second_screen_while_it_is_available() {
+        // Two screens, PC chosen: the PC has the screen whenever it's on, in either mode.
+        assert_eq!(screen_owner(Mac, Some(Windows), false, true), Some(Windows));
+        assert_eq!(
+            screen_owner(Windows, Some(Windows), false, true),
+            Some(Windows)
+        );
+        // A PC that's off falls back to the Mac.
+        assert_eq!(screen_owner(Mac, Some(Windows), false, false), None);
+        // PS5 chosen: the screen shows it while the switch sends it here, audio on or off.
+        assert_eq!(screen_owner(Mac, Some(Ps5), false, true), Some(Ps5));
+        assert_eq!(screen_owner(Ps5, Some(Ps5), false, true), Some(Ps5));
+        assert_eq!(screen_owner(Mac, Some(Ps5), false, false), None);
+        // No device offered: the screen stays with the Mac.
+        assert_eq!(screen_owner(Mac, None, false, true), None);
+    }
+
+    #[test]
+    fn a_one_screen_mac_switches_only_on_the_shortcut() {
+        for device in [Windows, Ps5] {
+            assert_eq!(
+                screen_owner(Mac, Some(device), true, true),
+                None,
+                "nothing at first"
+            );
+            assert_eq!(
+                screen_owner(device, Some(device), true, true),
+                Some(device),
+                "shortcut"
+            );
+            assert_eq!(
+                screen_owner(Mac, Some(device), true, true),
+                None,
+                "pressed again"
+            );
+        }
+    }
+
+    #[test]
+    fn game_mode_is_on_for_the_apps_lifetime() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = calls.clone();
+        let mut game_mode = GameMode::start(Box::new(move |setting: &str| {
+            log.borrow_mut().push(setting.to_string());
+            Ok(())
+        }));
+        assert_eq!(*calls.borrow(), ["on"]);
+        assert_eq!(game_mode.note, None);
+        // Mode changes never touch it; only stopping hands it back, once.
+        game_mode.stop();
+        game_mode.stop();
+        assert_eq!(*calls.borrow(), ["on", "auto"]);
+    }
+
+    #[test]
+    fn without_xcode_game_mode_is_left_alone() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = calls.clone();
+        let mut game_mode = GameMode::start(Box::new(move |setting: &str| {
+            log.borrow_mut().push(setting.to_string());
+            Err("Game Mode needs Xcode")
+        }));
+        assert_eq!(game_mode.note, Some("Game Mode needs Xcode"));
+        game_mode.stop();
+        assert_eq!(
+            *calls.borrow(),
+            ["on"],
+            "nothing was forced, so nothing to hand back"
+        );
     }
 
     #[test]

@@ -231,6 +231,8 @@ struct Worker {
     done: Option<Want>,
     /// A wake or display change asked to retry an owed hand-back.
     event: bool,
+    /// The request being carried out reported `Refused`.
+    refused: bool,
     flushes: Vec<Sender<()>>,
     last_ddc: Option<Instant>,
 }
@@ -256,6 +258,7 @@ impl Worker {
             claim,
             want: Want::Release,
             done: Some(Want::Release),
+            refused: false,
             flushes: Vec::new(),
             last_ddc: None,
         }
@@ -284,13 +287,30 @@ impl Worker {
             self.cool_down();
             self.drain();
             if self.needs_work() {
-                let wanted = self.want.clone();
-                self.event = false;
-                if self.reconcile(&wanted) {
-                    self.done = Some(wanted);
-                }
+                self.carry_out();
             }
         }
+    }
+
+    /// Carry out what is wanted now. A take that didn't happen (no such monitor, no DDC
+    /// service) is forgotten, so asking for it again later tries again. Nothing retries it
+    /// on its own.
+    fn carry_out(&mut self) {
+        let wanted = self.want.clone();
+        self.event = false;
+        self.refused = false;
+        if self.reconcile(&wanted) {
+            self.done = Some(wanted.clone());
+            if self.refused && self.claim.is_none() && self.want == wanted {
+                self.want = Want::Release;
+                self.done = Some(Want::Release);
+            }
+        }
+    }
+
+    fn refuse(&mut self, reason: String) {
+        self.refused = true;
+        (self.report)(Report::Refused(reason));
     }
 
     fn needs_work(&self) -> bool {
@@ -359,7 +379,7 @@ impl Worker {
         let monitor = match identity {
             Ok(id) => id,
             Err(e) => {
-                (self.report)(Report::Refused(e));
+                self.refuse(e);
                 return true;
             }
         };
@@ -377,7 +397,7 @@ impl Worker {
         let mut port = match self.open(&claim.monitor) {
             Ok(port) => port,
             Err(e) => {
-                (self.report)(Report::Refused(e));
+                self.refuse(e);
                 return true;
             }
         };
@@ -399,6 +419,7 @@ impl Worker {
         if detach && matches!(report, Report::Holding { .. }) {
             self.detach();
         }
+        self.refused = matches!(report, Report::Refused(_));
         (self.report)(report);
         true
     }
@@ -644,6 +665,7 @@ mod tests {
     struct FakeMonitors {
         log: Arc<Mutex<Vec<String>>>,
         attach_ok: bool,
+        connected: bool,
     }
 
     struct FakePort {
@@ -659,7 +681,9 @@ mod tests {
 
     impl Monitors for FakeMonitors {
         fn resolve(&mut self, _wanted: Option<&str>) -> Result<Identity, String> {
-            Ok(monitor())
+            self.connected
+                .then(monitor)
+                .ok_or("Monitor TEST0001 isn't connected".into())
         }
         fn open(&mut self, _identity: &Identity) -> Result<Box<dyn InputPort>, String> {
             let log = self.log.clone();
@@ -688,6 +712,7 @@ mod tests {
         let monitors = FakeMonitors {
             log: log.clone(),
             attach_ok,
+            connected: true,
         };
         let (tx, rx) = mpsc::channel();
         let w = Worker::new(dir.clone(), Box::new(monitors), rx, Box::new(|_| {}));
@@ -773,6 +798,51 @@ mod tests {
         w.run();
         assert_eq!(*log.lock().unwrap(), ["attach", "write 15"]);
         assert_eq!(load_claim(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_take_is_tried_again_only_when_asked_again() {
+        let (mut w, tx, log, dir) = worker("refused", true, None);
+        drop(tx);
+        let unplugged = |connected| FakeMonitors {
+            log: log.clone(),
+            attach_ok: true,
+            connected,
+        };
+        w.monitors = Box::new(unplugged(false));
+        w.want = hold(true);
+        w.carry_out();
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!w.needs_work(), "never retried on its own");
+        // The monitor is back and the app asks for the same thing again.
+        w.monitors = Box::new(unplugged(true));
+        w.want = hold(true);
+        assert!(w.needs_work());
+        w.carry_out();
+        assert_eq!(*log.lock().unwrap(), ["write 17", "detach"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handing_the_screen_from_the_pc_to_the_ps5_gives_it_back_first() {
+        let (mut w, tx, log, dir) = worker("pc-to-ps5", true, None);
+        drop(tx);
+        let pc = Want::Hold {
+            monitor: None,
+            input: 16,
+            restore: 15,
+            detach: true,
+        };
+        w.want = pc.clone();
+        w.carry_out();
+        w.want = hold(true);
+        w.carry_out();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["write 16", "detach", "attach", "write 15", "write 17", "detach"]
+        );
+        assert_eq!(load_claim(&dir).map(|c| c.input), Some(17));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
