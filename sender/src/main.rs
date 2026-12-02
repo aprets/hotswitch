@@ -2230,10 +2230,20 @@ impl App {
     /// one sent elsewhere gives it back.
     fn switch_output(&mut self, output: String) {
         eprintln!("hdmi switch: live output {output}");
-        self.switch_active = Some(output.clone());
+        let first = self.switch_active.replace(output.clone()).is_none();
         let Some(mine) = self.switch.as_ref().map(|s| s.output().to_string()) else {
             return;
         };
+        // The saved choice takes effect at launch, as if it had just been picked.
+        if first
+            && hdmi_switch::launch_selects(
+                &output,
+                &mine,
+                self.settings.device() == Some(Mode::Ps5) && !self.one_screen(),
+            )
+        {
+            self.select_switch();
+        }
         if self.entering_ps5.is_some() && output == mine {
             self.finish_entering_ps5();
         } else if hdmi_switch::should_leave(&output, &mine, self.mode == Mode::Ps5) {

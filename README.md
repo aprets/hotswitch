@@ -130,7 +130,7 @@ A dry run (`open --env HOTSWITCH_DRY_RUN=1 Hotswitch.app`) tries modes and hand-
 With an ESPHome HDMI switch sending the PS5 to one desk at a time (a select called "HDMI input" with outputs A, B, C, and LEDs "Input A/B/C LED"), each Mac follows it:
 
 - **Switching to the PS5** (shortcut or menu) first selects this Mac's output on the switch, waits up to 3 s for the switch's event stream to confirm, then starts the audio and takes the monitor. If the switch is unreachable or doesn't confirm, the local steps still run and the menu says so.
-- **Picking "Second screen: PS5"** on a desk with another screen selects this Mac's output too, without waiting; the monitor follows once the switch confirms. Launching Hotswitch never selects anything: the monitor goes to the PS5 only if the switch already sends it here.
+- **Picking "Second screen: PS5"** on a desk with another screen selects this Mac's output too, without waiting; the monitor follows once the switch confirms. Launching with the PS5 chosen does the same, but only if the switch is on the TV (A): it never takes the PS5 from the other desk.
 - **The event stream never takes the PS5.** When the switch moves to another output (the other Mac took the PS5, or someone pressed the button), this Mac stops using the PS5 and gives the monitor back, and leaves the switch alone. When it comes back to this desk's output and the PS5 is the chosen device, the monitor goes to it again.
 - **Once nobody here uses the PS5** (another device chosen, back to Mac on a one-screen desk, quit or sleep), the switch goes back to the TV (A), but only while it still shows this Mac's output.
 

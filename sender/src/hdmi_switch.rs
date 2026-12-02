@@ -186,6 +186,13 @@ pub fn should_leave(active: &str, mine: &str, in_ps5: bool) -> bool {
     in_ps5 && active != mine
 }
 
+/// The switch's first report after launch, on a Mac whose second screen belongs to the PS5:
+/// bring the PS5 here, as picking it in the menu does, but only from the TV (A). It never
+/// takes the PS5 from the other desk at launch.
+pub fn launch_selects(active: &str, mine: &str, wants_ps5: bool) -> bool {
+    wants_ps5 && active == IDLE_OUTPUT && mine != IDLE_OUTPUT
+}
+
 /// Where to send the switch when this Mac leaves PS5 mode by itself: back to the TV, but only
 /// while the switch still shows this Mac's output. Unknown means leave it alone.
 pub fn release_target(active: Option<&str>, mine: &str) -> Option<&'static str> {
@@ -332,6 +339,18 @@ mod tests {
         assert!(!should_leave("C", "C", true));
         assert!(!should_leave("C", "C", false), "never enters");
         assert!(!should_leave("B", "C", false));
+    }
+
+    #[test]
+    fn launch_brings_the_ps5_from_the_tv_but_never_from_the_other_desk() {
+        assert!(launch_selects("A", "C", true));
+        assert!(!launch_selects("B", "C", true), "Shui is playing");
+        assert!(!launch_selects("C", "C", true), "already here");
+        assert!(
+            !launch_selects("A", "C", false),
+            "the PC has the second screen"
+        );
+        assert!(!launch_selects("A", "A", true));
     }
 
     #[test]
