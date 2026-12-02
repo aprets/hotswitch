@@ -58,7 +58,9 @@ impl Limiter {
         let gain = self
             .max_gain
             .min(CEILING / self.envelope.max(f32::MIN_POSITIVE));
-        (l * gain, r * gain)
+        // The clamp only catches rounding: the gain already keeps the peak at the ceiling.
+        let out = |x: f32| (x * gain).clamp(-CEILING, CEILING);
+        (out(l), out(r))
     }
 }
 
