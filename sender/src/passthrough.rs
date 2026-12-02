@@ -452,26 +452,8 @@ impl Passthrough {
         self.ring.write.load(Ordering::Relaxed)
     }
 
-    /// Re-targets the ring when the default output has changed. The DefaultOutput unit
-    /// itself already follows it.
-    pub fn follow_default_output(&mut self) {
-        if get_default_device_id(false).is_some_and(|id| id != self.output_id) {
-            self.apply_output();
-        }
-    }
-
-    /// True when the devices this loop is bound to are gone or replaced, so it must be
-    /// dropped and started again: the input's name now belongs to another device (a dock
-    /// that rebooted comes back under a new id), or either device is no longer alive.
-    pub fn needs_rebind(&self) -> bool {
-        let input_now = input_devices()
-            .into_iter()
-            .find(|(_, name)| *name == self.input_name)
-            .map(|(id, _)| id);
-        input_now != Some(self.input_id) || !self.is_alive()
-    }
-
-    /// Cheap check that both bound devices still exist.
+    /// Cheap check that both bound devices still exist. Anything more (a device that came
+    /// back under the same id) is handled by rebuilding the loop on every device change.
     pub fn is_alive(&self) -> bool {
         is_alive(self.input_id) && is_alive(self.output_id)
     }

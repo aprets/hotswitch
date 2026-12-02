@@ -1977,19 +1977,13 @@ impl App {
         if !self.wants_passthrough() {
             return;
         }
-        match self.passthrough.as_ref().map(|p| p.needs_rebind()) {
-            Some(true) => {
-                eprintln!("passthrough: audio devices changed, rebinding input and output");
-                self.passthrough = None;
-                self.start_passthrough();
-            }
-            Some(false) => {
-                if let Some(p) = &mut self.passthrough {
-                    p.follow_default_output();
-                }
-            }
-            None => self.start_passthrough(),
+        // Every settled change rebuilds the loop from scratch. A device that leaves and comes
+        // back can keep its id and look alive while the units bound to it no longer match it:
+        // on 2 Dec AirPods reconnected crunchy, with mixed-up channels and no rebind.
+        if self.passthrough.take().is_some() {
+            eprintln!("passthrough: audio devices changed, rebinding input and output");
         }
+        self.start_passthrough();
         self.refresh_status_lines();
     }
 

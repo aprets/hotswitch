@@ -108,7 +108,7 @@ The PS5 plugs into the monitor over HDMI. The monitor's 3.5 mm audio out goes in
 
 Hotswitch forces macOS Game Mode on with Apple's `gamepolicyctl game-mode set on` for as long as it runs, for its lower Bluetooth latency to AirPods and controllers, and sets it back to `auto` when it quits. Switching devices never touches it. After a crash it stays on until the next launch forces it on again and the next quit hands it back. `gamepolicyctl` ships only with full Xcode in `/Applications`, not the Command Line Tools, and runs as the user. Without it everything else still works and the screen line says "Game Mode needs Xcode". An Xcode older than macOS can fail to run it; the line then says "Game Mode didn't turn on". macOS's own route, a game in full screen, doesn't fit: the PS5 isn't a Mac app, and a full-screen window would take over the screen that stays with the Mac.
 
-The loop follows the default output. It rebinds both its input and output after audio devices come and go (for example a dock that reboots), once they settle for a second, and restarts if its input stops delivering.
+The loop follows the default output. Whenever audio devices come and go or the default output changes (a dock that reboots, AirPods that reconnect), it rebuilds itself on the current devices once they settle for a second, and logs "rebinding". It does so even when a device came back under the same id, since the old binding may no longer match it. It also restarts if its input stops delivering.
 
 DDC rules:
 
