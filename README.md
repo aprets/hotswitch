@@ -102,7 +102,7 @@ Handing it back re-attaches the display first, waits two seconds for it to settl
 
 ### PS5 audio
 
-The PS5 plugs into the monitor over HDMI. The monitor's 3.5 mm audio out goes into a line or microphone input on the Mac, for example a dock's "Microphone In". Switching to the PS5 starts a low-latency loop from that input to the default output (two HAL units and a small lock-free ring, 64-frame buffers, +6 dB with a soft limiter, about 13 ms on top of the output device's own latency). If macOS hasn't decided on microphone access yet, it asks first, and a monitor that would switch away waits for the answer. Back to Mac stops the loop. Sleep goes back to the Mac; a locked or sleeping screen doesn't.
+The PS5 plugs into the monitor over HDMI. The monitor's 3.5 mm audio out goes into a line or microphone input on the Mac, for example a dock's "Microphone In". Switching to the PS5 starts a low-latency loop from that input to the default output (two HAL units and a small lock-free ring, 64-frame buffers, about 13 ms on top of the output device's own latency). It adds up to +6 dB while the input is quiet and turns that down as the input gets louder, so nothing it plays goes above -1 dBFS and loud passages aren't flattened. The log's meter line shows the input before that gain; `clipped` counts input samples at full scale, which means the line-in itself is overdriven: turn the monitor's or the PS5's volume down and the Mac's up. If macOS hasn't decided on microphone access yet, it asks first, and a monitor that would switch away waits for the answer. Back to Mac stops the loop. Sleep goes back to the Mac; a locked or sleeping screen doesn't.
 
 ### Game Mode
 
@@ -164,7 +164,7 @@ The app switches the second screen itself, so these two hooks shouldn't switch m
 
 - `on-mode-changed <from> <to>`: runs on every mode change, with `mac`, `windows` or `ps5`.
 
-Hooks run asynchronously during normal connection changes and are logged in `~/Library/Logs/hotswitch-sender.log`. Quit and relaunch cleanup waits for the disconnect hook to finish.
+Hooks run asynchronously during normal connection changes and are logged in `~/Library/Logs/hotswitch-sender.log`. Each launch keeps the previous run's log as `hotswitch-sender.log.1`. Quit and relaunch cleanup waits for the disconnect hook to finish.
 
 ### Windows receiver
 

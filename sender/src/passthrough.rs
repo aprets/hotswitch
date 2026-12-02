@@ -24,8 +24,43 @@ const RING_FRAMES: usize = 16384;
 const MAX_FRAMES: usize = 4096;
 /// IO buffer asked of both devices; they may round it up.
 const IO_FRAMES: u32 = 64;
-/// The dock's preamp distorts above about +18 dB, so the rest of the level comes from here.
+/// The dock's preamp distorts above about +18 dB, so the rest of the level comes from here,
+/// while the input is quiet enough to take it.
 const GAIN_DB: f32 = 6.0;
+/// Nothing Hotswitch plays goes above -1 dBFS, which leaves room for the output's resampler.
+const CEILING: f32 = 0.89;
+/// How fast the gain comes back after a loud passage.
+const RELEASE_SECONDS: f64 = 0.5;
+
+/// Hotswitch's own gain, never past `CEILING`: the full `GAIN_DB` while the input is quiet,
+/// less as it gets loud, so a hot line-in is turned down instead of flattened (a fixed +6 dB
+/// into a hard knee crackled on inputs above about -6.5 dBFS). One gain for both channels,
+/// down at once on a louder sample, back up over `RELEASE_SECONDS`. Nothing allocates.
+struct Limiter {
+    max_gain: f32,
+    /// Peak follower: the loudest recent sample, decaying.
+    envelope: f32,
+    release: f32,
+}
+
+impl Limiter {
+    fn new(gain_db: f32, rate: f64) -> Self {
+        Limiter {
+            max_gain: 10f32.powf(gain_db / 20.0),
+            envelope: 0.0,
+            release: (-1.0 / (RELEASE_SECONDS * rate)).exp() as f32,
+        }
+    }
+
+    #[inline(always)]
+    fn apply(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.envelope = (self.envelope * self.release).max(l.abs()).max(r.abs());
+        let gain = self
+            .max_gain
+            .min(CEILING / self.envelope.max(f32::MIN_POSITIVE));
+        (l * gain, r * gain)
+    }
+}
 
 /// Interleaved stereo ring, one writer (input thread) and one reader (output thread).
 struct Ring {
@@ -116,7 +151,7 @@ struct InputState {
     unit: sys::AudioUnit,
     buffer: Box<[f32]>,
     ring: Arc<Ring>,
-    gain: f32,
+    limiter: Limiter,
     /// A one-channel input plays in both ears: the unit fills only the left.
     mono: bool,
     dc: f32,
@@ -134,13 +169,13 @@ struct Callbacks {
 }
 
 impl Callbacks {
-    fn new(ring: &Arc<Ring>, gain: f32, mono: bool) -> Self {
+    fn new(ring: &Arc<Ring>, limiter: Limiter, mono: bool) -> Self {
         Callbacks {
             input: Box::into_raw(Box::new(InputState {
                 unit: ptr::null_mut(),
                 buffer: vec![0.0; MAX_FRAMES * 2].into_boxed_slice(),
                 ring: ring.clone(),
-                gain,
+                limiter,
                 mono,
                 dc: 0.0,
             })),
@@ -196,8 +231,9 @@ unsafe extern "C" fn input_proc(
         clipped += u32::from(l.abs() >= 0.99) + u32::from(r.abs() >= 0.99);
         state.dc += (l - state.dc) * 0.0005;
         let p = (w % RING_FRAMES) * 2;
-        ring.samples[p].store(limit(l * state.gain).to_bits(), Ordering::Relaxed);
-        ring.samples[p + 1].store(limit(r * state.gain).to_bits(), Ordering::Relaxed);
+        let (l, r) = state.limiter.apply(l, r);
+        ring.samples[p].store(l.to_bits(), Ordering::Relaxed);
+        ring.samples[p + 1].store(r.to_bits(), Ordering::Relaxed);
         w += 1;
     }
     ring.write.store(w, Ordering::Release);
@@ -335,7 +371,7 @@ impl Passthrough {
         if mono {
             eprintln!("passthrough: {input_name} is mono, playing it in both ears");
         }
-        let callbacks = Callbacks::new(&ring, 10f32.powf(GAIN_DB / 20.0), mono);
+        let callbacks = Callbacks::new(&ring, Limiter::new(GAIN_DB, in_rate), mono);
         let (global, input_scope, output_scope) = (
             sys::kAudioUnitScope_Global as u32,
             sys::kAudioUnitScope_Input as u32,
@@ -498,18 +534,6 @@ impl Passthrough {
             self.output_name,
             in_ms + ring_ms + out_ms
         );
-    }
-}
-
-/// Soft limiter above -0.45 dBFS.
-#[inline(always)]
-fn limit(y: f32) -> f32 {
-    if y > 0.95 {
-        0.95 + 0.05 * ((y - 0.95) / 0.05).tanh()
-    } else if y < -0.95 {
-        -0.95 - 0.05 * ((-y - 0.95) / 0.05).tanh()
-    } else {
-        y
     }
 }
 
@@ -710,4 +734,81 @@ fn channels(id: u32, scope: u32) -> u32 {
         })
         .map(|f| f.mChannelsPerFrame)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: f64 = 48000.0;
+
+    /// One second of a sine at `peak`, through the limiter; returns the output peak over
+    /// the last `tail` seconds.
+    fn play(limiter: &mut Limiter, peak: f32, seconds: f64, tail: f64) -> f32 {
+        let n = (seconds * RATE) as usize;
+        let skip = n - (tail * RATE) as usize;
+        let mut out = 0f32;
+        for i in 0..n {
+            let x = peak * (i as f32 * 0.0577).sin();
+            let (l, r) = limiter.apply(x, x);
+            assert!(
+                l.abs() <= CEILING && r.abs() <= CEILING,
+                "over the ceiling: {l}"
+            );
+            if i >= skip {
+                out = out.max(l.abs());
+            }
+        }
+        out
+    }
+
+    fn db(x: f32) -> f32 {
+        20.0 * x.log10()
+    }
+
+    #[test]
+    fn quiet_input_gets_the_full_gain() {
+        let mut limiter = Limiter::new(GAIN_DB, RATE);
+        let out = play(&mut limiter, 0.1, 1.0, 0.5); // -20 dBFS in
+        assert!(
+            (db(out) - (-20.0 + GAIN_DB)).abs() < 0.1,
+            "{} dBFS",
+            db(out)
+        );
+    }
+
+    #[test]
+    fn loud_or_clipped_input_is_turned_down_never_flattened() {
+        // 13:05 on 2 Dec: -7 to -6 dBFS, then full scale.
+        for peak in [0.45, 0.5, 1.0] {
+            let mut limiter = Limiter::new(GAIN_DB, RATE);
+            let out = play(&mut limiter, peak, 1.0, 0.5);
+            assert!(out <= CEILING, "{peak}: {out}");
+            // The waveform keeps its shape: the gain is turned down, not the peaks cut off.
+            assert!(out > CEILING * 0.99, "{peak}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_gain_comes_back_after_a_loud_passage() {
+        let mut limiter = Limiter::new(GAIN_DB, RATE);
+        play(&mut limiter, 1.0, 0.5, 0.1);
+        let right_after = play(&mut limiter, 0.1, 0.05, 0.05);
+        let later = play(&mut limiter, 0.1, 3.0, 0.5);
+        assert!(
+            db(right_after) < -15.0,
+            "still turned down: {}",
+            db(right_after)
+        );
+        assert!((db(later) - (-20.0 + GAIN_DB)).abs() < 0.2, "{}", db(later));
+    }
+
+    #[test]
+    fn a_mono_input_uses_the_same_gain_in_both_ears() {
+        // Mono plays the left channel in both ears; the gain follows it alone.
+        let mut limiter = Limiter::new(GAIN_DB, RATE);
+        let (l, r) = limiter.apply(0.1, 0.1);
+        assert_eq!(l, r);
+        assert!((db(l) - (-20.0 + GAIN_DB)).abs() < 0.01);
+    }
 }

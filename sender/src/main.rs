@@ -825,12 +825,20 @@ fn log_path() -> PathBuf {
         })
 }
 
+fn previous_log(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
 fn redirect_stdio_to_log() -> PathBuf {
     extern "C" {
         fn dup2(oldfd: i32, newfd: i32) -> i32;
         fn close(fd: i32) -> i32;
     }
     let path = log_path();
+    // The run before survives a relaunch as `<log>.1`, so an incident isn't lost to a restart.
+    let _ = std::fs::rename(&path, previous_log(&path));
     if let Ok(file) = std::fs::File::create(&path) {
         use std::os::unix::io::IntoRawFd;
         let fd = file.into_raw_fd();
@@ -2902,6 +2910,14 @@ mod tests {
             *calls.borrow(),
             ["on"],
             "nothing was forced, so nothing to hand back"
+        );
+    }
+
+    #[test]
+    fn the_previous_runs_log_is_kept_next_to_it() {
+        assert_eq!(
+            previous_log(Path::new("/Users/x/Library/Logs/hotswitch-sender.log")),
+            PathBuf::from("/Users/x/Library/Logs/hotswitch-sender.log.1")
         );
     }
 
